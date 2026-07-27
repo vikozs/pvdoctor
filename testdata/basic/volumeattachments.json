@@ -1,0 +1,10 @@
+{"items":[
+ {"metadata":{"name":"csi-88ffee00"},
+  "spec":{"attacher":"csi.vsphere.vmware.com","nodeName":"worker-07",
+   "source":{"persistentVolumeName":"pvc-4d5e6f70-node-gone"}},
+  "status":{"attached":true}},
+ {"metadata":{"name":"csi-11aabb22"},
+  "spec":{"attacher":"csi.vsphere.vmware.com","nodeName":"worker-02",
+   "source":{"persistentVolumeName":"pvc-1a2b3c4d-vsphere"}},
+  "status":{"attached":true}}
+]}

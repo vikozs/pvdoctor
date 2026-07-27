@@ -1,0 +1,6 @@
+{"items":[
+ {"metadata":{"name":"payments"},"status":{"phase":"Active"}},
+ {"metadata":{"name":"registry"},"status":{"phase":"Active"}},
+ {"metadata":{"name":"kafka"},"status":{"phase":"Active"}},
+ {"metadata":{"name":"analytics"},"status":{"phase":"Active"}}
+]}

@@ -1,0 +1,8 @@
+{"items":[
+ {"metadata":{"name":"payments-0","namespace":"payments"},
+  "spec":{"nodeName":"worker-02","volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-payments-0"}}]},
+  "status":{"phase":"Running"}},
+ {"metadata":{"name":"registry-7d9f8","namespace":"registry"},
+  "spec":{"nodeName":"worker-01","volumes":[{"name":"logs","persistentVolumeClaim":{"claimName":"registry-logs"}}]},
+  "status":{"phase":"Running"}}
+]}
