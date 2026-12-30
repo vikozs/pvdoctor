@@ -5,13 +5,30 @@ The most valuable contribution is a **failure mode**, not code.
 ## Reporting one
 
 ```sh
-mkdir dump && for r in pv pvc pods nodes volumeattachments namespaces events; do
-  kubectl get $r -A -o json > dump/$r.json 2>/dev/null || kubectl get $r -o json > dump/$r.json
-done
+(
+  set -euo pipefail
+  umask 077
+  mkdir dump
+  for r in pv pvc pods nodes volumeattachments events; do
+    kubectl get "$r" -A -o json | jq '{items: [.items[] | {
+      metadata: (.metadata | {name, namespace, uid, finalizers, creationTimestamp, deletionTimestamp}),
+      spec: (.spec // {} | {nodeName, attacher, volumeName, capacity, accessModes, storageClassName,
+        persistentVolumeReclaimPolicy, claimRef,
+        source: {persistentVolumeName: .source.persistentVolumeName?},
+        csi: (.csi | if . then {driver, volumeHandle, fsType} else null end),
+        volumes: [.volumes[]? | select(.persistentVolumeClaim) | {name, persistentVolumeClaim}]}),
+      status: (.status // {} | {phase, reason, message, attached, attachError, detachError}),
+      reason, message, type, count, lastTimestamp, involvedObject}]}' > "dump/$r.json"
+  done
+)
 ```
 
-Redact it (namespace names, volume handles, hostnames — the shapes matter, the
-values don't) and open an issue with:
+The filter drops environment variables, arguments, annotations and
+`volumeAttributes`, which often hold credentials. Do not replace it with a plain
+`-o json`.
+
+Then redact what is left (namespace names, volume handles, hostnames, event
+messages: the shapes matter, the values don't) and open an issue with:
 
 - the dump
 - what the symptom looked like
@@ -34,6 +51,9 @@ rule.
 ### Rules must
 
 - be pure: no I/O, no mutation, no clock reads except `st.Now`
+- stay silent when they conclude something from a missing object and
+  `st.Unread(resource)` is true
+- build commands with `step()`, which quotes values from the cluster
 - defer to a more specific rule rather than double-reporting the same volume
 - classify every step's `Danger` honestly
 - carry an `AntiFix` if the condition is one where finalizer removal is the

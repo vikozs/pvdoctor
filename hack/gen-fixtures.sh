@@ -6,12 +6,18 @@ set -euo pipefail
 DIR="${1:-testdata/basic}"
 mkdir -p "$DIR"
 
-ago() { date -u -d "-$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"$1" +%Y-%m-%dT%H:%M:%SZ; }
+# GNU date takes -d @seconds, BSD date (macOS) takes -r seconds.
+NOW=$(date +%s)
+ago() {
+  local t=$((NOW - $1 * 60))
+  date -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$t" +%Y-%m-%dT%H:%M:%SZ
+}
 
-T_SNAP=$(ago "3 hours")
-T_BACKUP=$(ago "40 minutes")
-T_UNKNOWN=$(ago "90 minutes")
-T_OLD=$(ago "20 days")
+# Minutes ago.
+T_SNAP=$(ago 180)
+T_BACKUP=$(ago 40)
+T_UNKNOWN=$(ago 90)
+T_OLD=$(ago 28800)
 
 cat > "$DIR/pv.json" <<EOF
 {"items":[
@@ -63,7 +69,15 @@ cat > "$DIR/pv.json" <<EOF
    "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
    "claimRef":{"kind":"PersistentVolumeClaim","namespace":"registry","name":"registry-logs","uid":"fff-666"},
    "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"cafe0000-1111-2222-3333-444444444444"}},
-  "status":{"phase":"Bound"}}
+  "status":{"phase":"Bound"}},
+
+ {"metadata":{"name":"pvc-708192a3-failed","uid":"708192a3","creationTimestamp":"$T_OLD",
+   "finalizers":["kubernetes.io/pv-protection"]},
+  "spec":{"capacity":{"storage":"12Gi"},"accessModes":["ReadWriteOnce"],
+   "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
+   "claimRef":{"kind":"PersistentVolumeClaim","namespace":"analytics","name":"scratch","uid":"999-777"},
+   "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"f00d0000-1111-2222-3333-444444444444"}},
+  "status":{"phase":"Failed","message":"no deletable volume plugin matched"}}
 ]}
 EOF
 
@@ -113,15 +127,6 @@ cat > "$DIR/volumeattachments.json" <<'EOF'
 ]}
 EOF
 
-cat > "$DIR/namespaces.json" <<'EOF'
-{"items":[
- {"metadata":{"name":"payments"},"status":{"phase":"Active"}},
- {"metadata":{"name":"registry"},"status":{"phase":"Active"}},
- {"metadata":{"name":"kafka"},"status":{"phase":"Active"}},
- {"metadata":{"name":"analytics"},"status":{"phase":"Active"}}
-]}
-EOF
-
 cat > "$DIR/events.json" <<EOF
 {"items":[
  {"metadata":{"name":"e1"},"type":"Warning","reason":"VolumeFailedDelete","count":214,
@@ -130,8 +135,8 @@ cat > "$DIR/events.json" <<EOF
   "message":"rpc error: code = FailedPrecondition desc = failed to delete volume e4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718: the volume still has 2 snapshots"},
  {"metadata":{"name":"e2"},"type":"Warning","reason":"FailedAttachVolume","count":9,
   "lastTimestamp":"$T_BACKUP",
-  "involvedObject":{"kind":"PersistentVolume","name":"pvc-4d5e6f70-node-gone"},
-  "message":"Multi-Attach error for volume pvc-4d5e6f70-node-gone: volume is already exclusively attached to one node"}
+  "involvedObject":{"kind":"Pod","namespace":"registry","name":"registry-7d9f8"},
+  "message":"Multi-Attach error for volume \\"pvc-4d5e6f70-node-gone\\" Volume is already exclusively attached to one node and can't be attached to another"}
 ]}
 EOF
 

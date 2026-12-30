@@ -33,5 +33,5 @@ release:
 		os=$${p%/*}; arch=$${p#*/}; ext=''; [ $$os = windows ] && ext='.exe'; \
 		echo "-> $$os/$$arch"; \
 		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 go build -ldflags '$(LDFLAGS)' \
-			-o dist/$(BIN)-$$os-$$arch$$ext ./cmd/$(BIN); \
+			-o dist/$(BIN)-$$os-$$arch$$ext ./cmd/$(BIN) || exit 1; \
 	done

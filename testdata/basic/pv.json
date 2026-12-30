@@ -1,6 +1,6 @@
 {"items":[
  {"metadata":{"name":"pvc-1a2b3c4d-vsphere","uid":"1a2b3c4d",
-   "deletionTimestamp":"2026-07-26T17:47:36Z","creationTimestamp":"2026-07-06T20:47:36Z",
+   "deletionTimestamp":"2026-12-30T11:40:37Z","creationTimestamp":"2026-12-10T14:40:37Z",
    "finalizers":["kubernetes.io/pv-protection","external-attacher/csi-vsphere-vmware-com"]},
   "spec":{"capacity":{"storage":"50Gi"},"accessModes":["ReadWriteOnce"],
    "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
@@ -8,7 +8,7 @@
    "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"e4f5a6b7-c8d9-4e0f-a1b2-c3d4e5f60718","fsType":"ext4"}},
   "status":{"phase":"Bound"}},
 
- {"metadata":{"name":"pvc-2b3c4d5e-detached","uid":"2b3c4d5e","creationTimestamp":"2026-07-06T20:47:36Z",
+ {"metadata":{"name":"pvc-2b3c4d5e-detached","uid":"2b3c4d5e","creationTimestamp":"2026-12-10T14:40:37Z",
    "finalizers":["kubernetes.io/pv-protection"]},
   "spec":{"capacity":{"storage":"20Gi"},"accessModes":["ReadWriteOnce"],
    "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Retain",
@@ -16,8 +16,8 @@
    "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"11111111-2222-3333-4444-555555555555"}},
   "status":{"phase":"Released"}},
 
- {"metadata":{"name":"pvc-3c4d5e6f-kasten","uid":"3c4d5e6f","creationTimestamp":"2026-07-06T20:47:36Z",
-   "deletionTimestamp":"2026-07-26T20:07:36Z",
+ {"metadata":{"name":"pvc-3c4d5e6f-kasten","uid":"3c4d5e6f","creationTimestamp":"2026-12-10T14:40:37Z",
+   "deletionTimestamp":"2026-12-30T14:00:37Z",
    "finalizers":["kubernetes.io/pv-protection","kasten.io/k10-protection"]},
   "spec":{"capacity":{"storage":"100Gi"},"accessModes":["ReadWriteOnce"],
    "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
@@ -25,7 +25,7 @@
    "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"99999999-8888-7777-6666-555555555555"}},
   "status":{"phase":"Bound"}},
 
- {"metadata":{"name":"pvc-4d5e6f70-node-gone","uid":"4d5e6f70","creationTimestamp":"2026-07-06T20:47:36Z",
+ {"metadata":{"name":"pvc-4d5e6f70-node-gone","uid":"4d5e6f70","creationTimestamp":"2026-12-10T14:40:37Z",
    "finalizers":["kubernetes.io/pv-protection"]},
   "spec":{"capacity":{"storage":"10Gi"},"accessModes":["ReadWriteOnce"],
    "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
@@ -33,19 +33,27 @@
    "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}},
   "status":{"phase":"Bound"}},
 
- {"metadata":{"name":"pvc-5e6f7081-mystery","uid":"5e6f7081","creationTimestamp":"2026-07-06T20:47:36Z",
-   "deletionTimestamp":"2026-07-26T19:17:36Z",
+ {"metadata":{"name":"pvc-5e6f7081-mystery","uid":"5e6f7081","creationTimestamp":"2026-12-10T14:40:37Z",
+   "deletionTimestamp":"2026-12-30T13:10:37Z",
    "finalizers":["kubernetes.io/pv-protection","some-operator.example.com/cleanup"]},
   "spec":{"capacity":{"storage":"5Gi"},"accessModes":["ReadWriteOnce"],
    "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
    "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"deadbeef-0000-1111-2222-333333333333"}},
   "status":{"phase":"Released"}},
 
- {"metadata":{"name":"pvc-6f708192-healthy","uid":"6f708192","creationTimestamp":"2026-07-06T20:47:36Z",
+ {"metadata":{"name":"pvc-6f708192-healthy","uid":"6f708192","creationTimestamp":"2026-12-10T14:40:37Z",
    "finalizers":["kubernetes.io/pv-protection"]},
   "spec":{"capacity":{"storage":"8Gi"},"accessModes":["ReadWriteOnce"],
    "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
    "claimRef":{"kind":"PersistentVolumeClaim","namespace":"registry","name":"registry-logs","uid":"fff-666"},
    "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"cafe0000-1111-2222-3333-444444444444"}},
-  "status":{"phase":"Bound"}}
+  "status":{"phase":"Bound"}},
+
+ {"metadata":{"name":"pvc-708192a3-failed","uid":"708192a3","creationTimestamp":"2026-12-10T14:40:37Z",
+   "finalizers":["kubernetes.io/pv-protection"]},
+  "spec":{"capacity":{"storage":"12Gi"},"accessModes":["ReadWriteOnce"],
+   "storageClassName":"thin-csi","persistentVolumeReclaimPolicy":"Delete",
+   "claimRef":{"kind":"PersistentVolumeClaim","namespace":"analytics","name":"scratch","uid":"999-777"},
+   "csi":{"driver":"csi.vsphere.vmware.com","volumeHandle":"f00d0000-1111-2222-3333-444444444444"}},
+  "status":{"phase":"Failed","message":"no deletable volume plugin matched"}}
 ]}
