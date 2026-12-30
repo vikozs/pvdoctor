@@ -8,7 +8,7 @@
 package model
 
 import (
-	"fmt"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -133,9 +133,9 @@ type VolumeAttachment struct {
 		} `json:"source"`
 	} `json:"spec"`
 	Status struct {
-		Attached     bool `json:"attached"`
-		AttachError  *struct{ Message string } `json:"attachError,omitempty"`
-		DetachError  *struct{ Message string } `json:"detachError,omitempty"`
+		Attached    bool                      `json:"attached"`
+		AttachError *struct{ Message string } `json:"attachError,omitempty"`
+		DetachError *struct{ Message string } `json:"detachError,omitempty"`
 	} `json:"status"`
 }
 
@@ -169,13 +169,6 @@ type Node struct {
 	Metadata ObjectMeta `json:"metadata"`
 }
 
-type Namespace struct {
-	Metadata ObjectMeta `json:"metadata"`
-	Status   struct {
-		Phase string `json:"phase,omitempty"`
-	} `json:"status"`
-}
-
 type Event struct {
 	Metadata       ObjectMeta `json:"metadata"`
 	Reason         string     `json:"reason,omitempty"`
@@ -194,11 +187,30 @@ type State struct {
 	VolumeAttachments []VolumeAttachment
 	Pods              []Pod
 	Nodes             []Node
-	Namespaces        []Namespace
 	Events            []Event
 	// BackendFindings is populated by optional backend probes (vSphere CNS, etc.)
 	// keyed by PV name.
 	BackendFindings map[string][]Finding
+	// Missing maps a resource ("pvc", "nodes", ...) that could not be read to
+	// the reason. A rule that concludes something from the absence of an object
+	// must stay silent when that resource is in here.
+	Missing map[string]string
+}
+
+// Unread reports whether the resource could not be read, so that its empty
+// list means "unknown" and not "none".
+func (s State) Unread(resource string) bool {
+	_, ok := s.Missing[resource]
+	return ok
+}
+
+func (s State) PV(name string) (PersistentVolume, bool) {
+	for _, pv := range s.PVs {
+		if pv.Metadata.Name == name {
+			return pv, true
+		}
+	}
+	return PersistentVolume{}, false
 }
 
 // Finding is a raw observation from a storage backend probe.
@@ -238,13 +250,24 @@ func (s State) PodsUsingPVC(ns, name string) []Pod {
 	return out
 }
 
-// EventsFor returns events whose involvedObject matches kind/name.
-func (s State) EventsFor(kind, name string) []Event {
+// EventsForPV returns events about this very volume. A PV is cluster-scoped, so
+// its events carry no object namespace and live in "default" (or kube-system);
+// anything else claiming to be about it was written by someone with rights in
+// just one namespace. A differing UID means an earlier volume of the same name.
+func (s State) EventsForPV(pv PersistentVolume) []Event {
 	var out []Event
 	for _, e := range s.Events {
-		if e.InvolvedObject.Name == name && (kind == "" || e.InvolvedObject.Kind == kind) {
-			out = append(out, e)
+		o := e.InvolvedObject
+		if o.Kind != "PersistentVolume" || o.Name != pv.Metadata.Name || o.Namespace != "" {
+			continue
 		}
+		if ns := e.Metadata.Namespace; ns != "" && ns != "default" && ns != "kube-system" {
+			continue
+		}
+		if o.UID != "" && pv.Metadata.UID != "" && o.UID != pv.Metadata.UID {
+			continue
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -312,7 +335,11 @@ type Step struct {
 }
 
 func (s Step) MarshalJSON() ([]byte, error) {
-	return []byte(fmt.Sprintf(`{"cmd":%q,"note":%q,"danger":%q}`, s.Cmd, s.Note, s.Danger.String())), nil
+	return json.Marshal(struct {
+		Cmd    string `json:"cmd"`
+		Note   string `json:"note"`
+		Danger string `json:"danger"`
+	}{s.Cmd, s.Note, s.Danger.String()})
 }
 
 // Diagnosis is what a rule emits when it matches.

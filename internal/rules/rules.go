@@ -2,6 +2,7 @@ package rules
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,37 +19,89 @@ func init() {
 	register(retainNotABug{})
 	register(multiAttach{})
 	register(terminatingTooLong{})
+	register(failedPhase{})
 }
 
 // The canonical warning, repeated wherever it applies. Removing a finalizer
 // makes the Kubernetes object disappear; it does not delete the backing disk,
 // and afterwards nothing in the cluster remembers that the disk exists.
-const finalizerAntiFix = `Do NOT run "kubectl patch pv <name> -p '{\"metadata\":{\"finalizers\":null}}'".
+const finalizerAntiFix = `Do NOT run "kubectl patch pv <name> -p '{"metadata":{"finalizers":null}}'".
 That deletes the Kubernetes object while the backing disk still exists on the
 storage system. The PV is then unrecoverable by CSI, the capacity stays
 allocated, and nothing in the cluster records the orphan. Resolve the backend
 condition first; the finalizer clears itself.`
 
-func evidenceFromEvents(st model.State, name string, match ...string) []string {
+// evidenceFromEvents returns the events about pv whose reason or message
+// contains one of the given strings.
+func evidenceFromEvents(st model.State, pv model.PersistentVolume, match ...string) []string {
 	var ev []string
-	for _, e := range st.EventsFor("PersistentVolume", name) {
-		msg := strings.ToLower(e.Message)
-		ok := len(match) == 0
-		for _, m := range match {
-			if strings.Contains(msg, strings.ToLower(m)) {
-				ok = true
-				break
-			}
-		}
-		if ok {
-			line := fmt.Sprintf("event %s: %s", e.Reason, strings.TrimSpace(e.Message))
-			if e.Count > 1 {
-				line += fmt.Sprintf(" (x%d)", e.Count)
-			}
-			ev = append(ev, line)
+	for _, e := range st.EventsForPV(pv) {
+		if containsAny(e.Reason+" "+e.Message, match...) {
+			ev = append(ev, eventLine(e))
 		}
 	}
 	return ev
+}
+
+// evidenceOfFailedDelete also considers the PV status, which outlives events:
+// those expire after an hour by default.
+func evidenceOfFailedDelete(st model.State, pv model.PersistentVolume, match ...string) []string {
+	ev := evidenceFromEvents(st, pv, match...)
+	if pv.Status.Phase == "Failed" && containsAny(pv.Status.Reason+" "+pv.Status.Message, match...) {
+		ev = append(ev, statusLine(pv))
+	}
+	return ev
+}
+
+func containsAny(s string, match ...string) bool {
+	s = strings.ToLower(s)
+	for _, m := range match {
+		if strings.Contains(s, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+func eventLine(e model.Event) string {
+	line := fmt.Sprintf("event %s: %s", e.Reason, strings.TrimSpace(e.Message))
+	if e.Count > 1 {
+		line += fmt.Sprintf(" (x%d)", e.Count)
+	}
+	return line
+}
+
+func statusLine(pv model.PersistentVolume) string {
+	reason, msg := pv.Status.Reason, strings.TrimSpace(pv.Status.Message)
+	if reason == "" {
+		reason = "(none)"
+	}
+	if msg == "" {
+		msg = "(none)"
+	}
+	return fmt.Sprintf("status phase=%s reason=%s message=%s", pv.Status.Phase, reason, msg)
+}
+
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,][A-Za-z0-9_./:@%+=,-]*$`)
+
+// step builds a remediation step whose command contains values read from the
+// cluster. Users paste these commands into a shell, and names, handles and
+// drivers may come from an untrusted dump, so every value is quoted. A value
+// that could be taken for an option, or that hides control characters, is not
+// printed as part of a command at all.
+func step(danger model.Danger, note, format string, args ...string) model.Step {
+	quoted := make([]any, len(args))
+	for i, a := range args {
+		if a == "" || strings.HasPrefix(a, "-") || strings.ContainsFunc(a, func(r rune) bool { return r < ' ' || (r >= 0x7f && r < 0xa0) }) {
+			return model.Step{Danger: danger, Note: "Command left out, because a value it needs is empty or contains unsafe characters. " + note}
+		}
+		if plainWord.MatchString(a) {
+			quoted[i] = a
+		} else {
+			quoted[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return model.Step{Cmd: fmt.Sprintf(format, quoted...), Note: note, Danger: danger}
 }
 
 func stuck(pv model.PersistentVolume) bool {
@@ -68,7 +121,9 @@ func (r orphanedCNSSnapshot) Check(pv model.PersistentVolume, st model.State) *m
 	if !strings.Contains(pv.Driver(), "vsphere") || !stuck(pv) {
 		return nil
 	}
-	ev := evidenceFromEvents(st, pv.Metadata.Name, "snapshot", "still has", "DeleteVolume")
+	// "DeleteVolume failed" alone proves nothing about snapshots: expired
+	// credentials look the same. The message must name them.
+	ev := evidenceOfFailedDelete(st, pv, "snapshot")
 	for _, f := range st.BackendFindings[pv.Metadata.Name] {
 		if f.Kind == "snapshot" {
 			ev = append(ev, fmt.Sprintf("CNS probe: snapshot %s on FCD %s", f.ID, pv.VolumeHandle()))
@@ -88,13 +143,13 @@ func (r orphanedCNSSnapshot) Check(pv model.PersistentVolume, st model.State) *m
 			"a timing issue and will not resolve on its own.",
 		Evidence: ev,
 		Remediation: []model.Step{
-			{Cmd: fmt.Sprintf("govc volume.snapshot.ls %s", handle),
-				Note: "List snapshots on the FCD. Requires govc and vCenter credentials.", Danger: model.Safe},
-			{Cmd: fmt.Sprintf("govc volume.snapshot.rm %s <snapshot-id>", handle),
-				Note: "Remove each snapshot. Confirm with the backup owner first that the snapshot is not an active restore point.", Danger: model.Caution},
-			{Note: "No govc? In vCenter: Monitor > Cloud Native Storage > Container Volumes, find the volume by its ID, delete its snapshots. Or delegate to the vSphere team with the FCD ID above.", Danger: model.Safe},
-			{Cmd: fmt.Sprintf("kubectl get pv %s -w", pv.Metadata.Name),
-				Note: "Once the last snapshot is gone, CSI retries DeleteVolume and the finalizer clears by itself. Do nothing else.", Danger: model.Safe},
+			step(model.Safe, "List snapshots on the FCD. Requires govc and vCenter credentials.",
+				"govc volume.snapshot.ls %s", handle),
+			step(model.Destructive, "Remove each snapshot. This cannot be undone: confirm with the backup owner first that the snapshot is not an active restore point.",
+				"govc volume.snapshot.rm %s <snapshot-id>", handle),
+			{Note: "No govc? In vCenter: Monitor > Cloud Native Storage > Container Volumes, find the volume by its ID, delete its snapshots. Or delegate to the vSphere team with the FCD ID above.", Danger: model.Destructive},
+			step(model.Safe, "Once the last snapshot is gone, CSI retries DeleteVolume and the finalizer clears by itself. Do nothing else.",
+				"kubectl get pv %s -w", pv.Metadata.Name),
 		},
 		AntiFix: finalizerAntiFix + "\n\nFor vSphere specifically: the orphaned VMDK keeps consuming datastore " +
 			"capacity and no longer appears in the CNS container-volume view, which makes it " +
@@ -120,7 +175,7 @@ func (r csiDeleteVolumeFailing) Check(pv model.PersistentVolume, st model.State)
 	if (orphanedCNSSnapshot{}).Check(pv, st) != nil {
 		return nil
 	}
-	ev := evidenceFromEvents(st, pv.Metadata.Name, "failed to delete", "DeleteVolume", "VolumeFailedDelete", "rpc error")
+	ev := evidenceOfFailedDelete(st, pv, "failed to delete", "DeleteVolume", "VolumeFailedDelete", "rpc error")
 	if len(ev) == 0 {
 		return nil
 	}
@@ -133,13 +188,30 @@ func (r csiDeleteVolumeFailing) Check(pv model.PersistentVolume, st model.State)
 			"the backend is read-only.", pv.Driver()),
 		Evidence: ev,
 		Remediation: []model.Step{
-			{Cmd: fmt.Sprintf("kubectl -n kube-system logs -l app=%s -c csi-provisioner --tail=100 | grep -i %s", strings.Split(pv.Driver(), ".")[0], pv.VolumeHandle()),
-				Note: "Read the driver's own error. Namespace and label differ per driver; on OpenShift try -n openshift-cluster-csi-drivers.", Danger: model.Safe},
+			logStep(pv),
 			{Note: "If the backing volume genuinely no longer exists on the array, the correct fix is to make the driver's delete succeed (or idempotently no-op), not to strip the finalizer.", Danger: model.Safe},
 		},
 		AntiFix: finalizerAntiFix,
 		DocsRef: "docs/failure-modes.md#csi-deletevolume-failing",
 	}
+}
+
+// controllerLogs says where each driver's provisioner sidecar runs in a default
+// installation: namespace and app label.
+var controllerLogs = map[string][2]string{
+	"csi.vsphere.vmware.com": {"vmware-system-csi", "vsphere-csi-controller"},
+	"ebs.csi.aws.com":        {"kube-system", "ebs-csi-controller"},
+	"disk.csi.azure.com":     {"kube-system", "csi-azuredisk-controller"},
+}
+
+func logStep(pv model.PersistentVolume) model.Step {
+	const note = "Read the driver's own error. "
+	if at, ok := controllerLogs[pv.Driver()]; ok {
+		return step(model.Safe, note+"Namespace and label are those of a default install; on OpenShift look in openshift-cluster-csi-drivers.",
+			"kubectl -n %s logs -l app=%s -c csi-provisioner --tail=200 | grep -iF %s", at[0], at[1], pv.VolumeHandle())
+	}
+	return step(model.Safe, note+"Find the controller pod of driver "+pv.Driver()+" first: kubectl get pods -A | grep -i csi",
+		"kubectl -n <namespace> logs <controller-pod> -c csi-provisioner --tail=200 | grep -iF %s", pv.VolumeHandle())
 }
 
 // ---------- 3. dangling VolumeAttachment ----------
@@ -152,6 +224,9 @@ func (danglingVolumeAttachment) Summary() string {
 }
 
 func (r danglingVolumeAttachment) Check(pv model.PersistentVolume, st model.State) *model.Diagnosis {
+	if st.Unread("nodes") {
+		return nil // no node list: every node would look deleted
+	}
 	var ev []string
 	var vaNames []string
 	for _, va := range st.AttachmentsFor(pv.Metadata.Name) {
@@ -165,14 +240,12 @@ func (r danglingVolumeAttachment) Check(pv model.PersistentVolume, st model.Stat
 		return nil
 	}
 	steps := []model.Step{
-		{Cmd: fmt.Sprintf("kubectl get volumeattachment %s -o yaml", vaNames[0]), Note: "Confirm the node is genuinely gone and not merely NotReady.", Danger: model.Safe},
+		step(model.Safe, "Confirm the node is genuinely gone and not merely NotReady.", "kubectl get volumeattachment %s -o yaml", vaNames[0]),
 	}
 	for _, n := range vaNames {
-		steps = append(steps, model.Step{
-			Cmd:    fmt.Sprintf("kubectl delete volumeattachment %s", n),
-			Note:   "Safe once the node is confirmed deleted: the attachment describes a machine that no longer exists. This does not touch data.",
-			Danger: model.Caution,
-		})
+		steps = append(steps, step(model.Caution,
+			"Safe once the node is confirmed deleted: the attachment describes a machine that no longer exists. This does not touch data.",
+			"kubectl delete volumeattachment %s", n))
 	}
 	return &model.Diagnosis{
 		Title:    "Attachment left behind by a deleted node",
@@ -222,7 +295,7 @@ func (r pvcProtectionLivePod) Check(pv model.PersistentVolume, st model.State) *
 			"it needs the workload scaled down.",
 		Evidence: ev,
 		Remediation: []model.Step{
-			{Cmd: fmt.Sprintf("kubectl -n %s get pods -o wide", pvc.Metadata.Namespace), Note: "Identify the owning Deployment/StatefulSet.", Danger: model.Safe},
+			step(model.Safe, "Identify the owning Deployment/StatefulSet.", "kubectl -n %s get pods -o wide", pvc.Metadata.Namespace),
 			{Note: "Scale the owning controller to 0. Deleting the pod alone is not enough: the controller recreates it and the finalizer stays.", Danger: model.Caution},
 		},
 		AntiFix: "Removing the pvc-protection finalizer while a pod has the volume mounted " +
@@ -240,13 +313,14 @@ func (backupFinalizer) Summary() string {
 	return "A backup product's finalizer is holding the volume"
 }
 
-var backupFinalizers = map[string]string{
-	"kasten":   "Kasten K10",
-	"k10":      "Kasten K10",
-	"velero":   "Velero",
-	"trilio":   "TrilioVault",
-	"stash":    "Stash",
-	"portworx": "Portworx",
+// Order matters: the first match names the product.
+var backupFinalizers = []struct{ match, product string }{
+	{"kasten", "Kasten K10"},
+	{"k10", "Kasten K10"},
+	{"velero", "Velero"},
+	{"trilio", "TrilioVault"},
+	{"stash", "Stash"},
+	{"portworx", "Portworx"},
 }
 
 func (r backupFinalizer) Check(pv model.PersistentVolume, st model.State) *model.Diagnosis {
@@ -257,10 +331,13 @@ func (r backupFinalizer) Check(pv model.PersistentVolume, st model.State) *model
 	var product string
 	for _, f := range pv.Metadata.Finalizers {
 		lf := strings.ToLower(f)
-		for k, name := range backupFinalizers {
-			if strings.Contains(lf, k) {
-				product = name
+		for _, b := range backupFinalizers {
+			if strings.Contains(lf, b.match) {
+				if product == "" {
+					product = b.product
+				}
 				ev = append(ev, "finalizer: "+f)
+				break
 			}
 		}
 	}
@@ -302,29 +379,49 @@ func (r staleClaimRef) Check(pv model.PersistentVolume, st model.State) *model.D
 	if pv.Status.Phase != "Bound" && pv.Status.Phase != "Released" {
 		return nil
 	}
-	ref := pv.Spec.ClaimRef
-	if _, ok := st.PVC(ref.Namespace, ref.Name); ok {
-		return nil
+	if st.Unread("pvc") {
+		return nil // no PVC list: every claim would look deleted
 	}
+	ref := pv.Spec.ClaimRef
+	claim := ref.Namespace + "/" + ref.Name
+	title := "claimRef points at a deleted PVC"
+	cause := fmt.Sprintf("The PV still references %s, which does not exist.", claim)
+	ev := []string{fmt.Sprintf("phase=%s reclaimPolicy=%s claimRef=%s uid=%s",
+		pv.Status.Phase, pv.Spec.PersistentVolumeReclaimPolicy, claim, ref.UID)}
+	if pvc, ok := st.PVC(ref.Namespace, ref.Name); ok {
+		if ref.UID == "" || pvc.Metadata.UID == "" || ref.UID == pvc.Metadata.UID {
+			return nil
+		}
+		title = "claimRef points at an earlier PVC of the same name"
+		cause = fmt.Sprintf("The PV was bound to a previous %s. A PVC with that name exists again, but it is a different object (its UID differs), so it does not own this volume.", claim)
+		ev = append(ev, "current PVC uid="+pvc.Metadata.UID)
+	}
+	cause += " While the claimRef is set, no other PVC can bind to this volume."
 	sev := model.SevWarning
 	if pv.Status.Phase == "Bound" {
 		sev = model.SevCritical
 	}
+	var steps []model.Step
+	if pv.Spec.PersistentVolumeReclaimPolicy == "Retain" {
+		cause += " reclaimPolicy=Retain, so Kubernetes has not deleted the data."
+	} else {
+		cause += fmt.Sprintf(" reclaimPolicy=%s: Kubernetes is entitled to delete the backing disk, and may already be doing so. Do not assume the data is safe.",
+			pv.Spec.PersistentVolumeReclaimPolicy)
+		steps = append(steps, step(model.Caution, "Do you need the data? Then do this first: it stops Kubernetes from deleting the disk.",
+			`kubectl patch pv %s -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`, pv.Metadata.Name),
+			model.Step{Note: "Confirm on the storage system that the disk still exists before going on.", Danger: model.Safe})
+	}
+	steps = append(steps,
+		step(model.Caution, "Clears only the claimRef, so that the volume returns to Available. It does not touch the backing disk, but any matching PVC can then bind to it and write to the existing data.",
+			`kubectl patch pv %s --type=json -p='[{"op":"remove","path":"/spec/claimRef"}]'`, pv.Metadata.Name),
+		model.Step{Note: "To bind it to a specific new PVC instead, set claimRef.name/namespace and clear claimRef.uid.", Danger: model.Caution})
 	return &model.Diagnosis{
-		Title:    "claimRef points at a deleted PVC",
-		Severity: sev,
-		Cause: fmt.Sprintf("The PV still references %s/%s, which does not exist. While the "+
-			"claimRef is set, no new PVC can bind to this volume - it is reserved for a "+
-			"claim that will never come back. With reclaimPolicy=%s the data is intact.",
-			ref.Namespace, ref.Name, pv.Spec.PersistentVolumeReclaimPolicy),
-		Evidence: []string{fmt.Sprintf("phase=%s claimRef=%s/%s uid=%s", pv.Status.Phase, ref.Namespace, ref.Name, ref.UID)},
-		Remediation: []model.Step{
-			{Note: "To keep the data and let a new PVC bind, clear only the claimRef. The volume returns to Available.", Danger: model.Safe},
-			{Cmd: fmt.Sprintf(`kubectl patch pv %s --type=json -p='[{"op":"remove","path":"/spec/claimRef"}]'`, pv.Metadata.Name),
-				Note: "Reversible and non-destructive: it does not touch the backing disk.", Danger: model.Caution},
-			{Note: "To bind it to a specific new PVC instead, set claimRef.name/namespace and clear claimRef.uid.", Danger: model.Caution},
-		},
-		DocsRef: "docs/failure-modes.md#stale-claimref",
+		Title:       title,
+		Severity:    sev,
+		Cause:       cause,
+		Evidence:    ev,
+		Remediation: steps,
+		DocsRef:     "docs/failure-modes.md#stale-claimref",
 	}
 }
 
@@ -379,12 +476,12 @@ func (r multiAttach) Check(pv model.PersistentVolume, st model.State) *model.Dia
 	if !rwo {
 		return nil
 	}
-	ev := evidenceFromEvents(st, pv.Metadata.Name, "Multi-Attach", "volume is already exclusively attached")
-	if pv.Spec.ClaimRef != nil {
-		for _, e := range st.EventsFor("Pod", "") {
-			if strings.Contains(e.Message, "Multi-Attach") && strings.Contains(e.Message, pv.Metadata.Name) {
-				ev = append(ev, "pod event: "+strings.TrimSpace(e.Message))
-			}
+	terms := []string{"Multi-Attach", "volume is already exclusively attached"}
+	ev := evidenceFromEvents(st, pv, terms...)
+	// Kubernetes reports this on the waiting pod, not on the PV.
+	for _, e := range st.Events {
+		if e.InvolvedObject.Kind == "Pod" && containsAny(e.Message, terms...) && mentions(e.Message, pv.Metadata.Name) {
+			ev = append(ev, "pod/"+e.InvolvedObject.Name+" "+eventLine(e))
 		}
 	}
 	if len(ev) == 0 {
@@ -399,12 +496,36 @@ func (r multiAttach) Check(pv model.PersistentVolume, st model.State) *model.Dia
 			"strategy where old and new pods overlap.",
 		Evidence: ev,
 		Remediation: []model.Step{
-			{Note: "For a rolling update: switch the workload to strategy Recreate, or use a StatefulSet. RWO plus RollingUpdate deadlocks by construction.", Danger: model.Safe},
+			{Note: "For a rolling update: switch the workload to strategy Recreate, or use a StatefulSet. RWO plus RollingUpdate deadlocks by construction.", Danger: model.Caution},
 			{Note: "After a node failure: confirm the old node is truly gone before forcing detach, otherwise two kernels may write to one filesystem.", Danger: model.Caution},
-			{Note: "If genuinely shared access is required, move to an RWX class (CephFS/NFS) rather than fighting the attachment.", Danger: model.Safe},
+			{Note: "If genuinely shared access is required, move to an RWX class (CephFS/NFS) rather than fighting the attachment.", Danger: model.Caution},
 		},
 		DocsRef: "docs/failure-modes.md#multi-attach-rwo",
 	}
+}
+
+// mentions reports whether text contains name as a whole object name, so that
+// "pvc-1" is not found in "pvc-10".
+func mentions(text, name string) bool {
+	part := func(i int) bool {
+		if i < 0 || i >= len(text) {
+			return false
+		}
+		c := text[i]
+		return c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z'
+	}
+	for from := 0; name != ""; {
+		i := strings.Index(text[from:], name)
+		if i < 0 {
+			return false
+		}
+		start, end := from+i, from+i+len(name)
+		if !part(start-1) && !part(end) {
+			return true
+		}
+		from = start + 1
+	}
+	return false
 }
 
 // ---------- 9. terminating too long, no other explanation ----------
@@ -441,11 +562,47 @@ func (r terminatingTooLong) Check(pv model.PersistentVolume, st model.State) *mo
 			fmt.Sprintf("finalizers=%v phase=%s driver=%s", pv.Metadata.Finalizers, pv.Status.Phase, pv.Driver()),
 		},
 		Remediation: []model.Step{
-			{Cmd: fmt.Sprintf("kubectl describe pv %s", pv.Metadata.Name), Note: "Read the events at the bottom.", Danger: model.Safe},
+			step(model.Safe, "Read the events at the bottom.", "kubectl describe pv %s", pv.Metadata.Name),
 			{Note: "Identify which controller owns each finalizer above and check that it is running and healthy. A finalizer whose controller is uninstalled will never clear - that is the one legitimate reason to remove one by hand, and only after confirming the backing storage is already gone.", Danger: model.Safe},
-			{Note: "If this turns out to be a recognisable pattern, please open an issue with the (redacted) output of 'pvdoctor dump' - new rules come from real cases.", Danger: model.Safe},
+			{Note: "If this turns out to be a recognisable pattern, please open an issue with a redacted dump (CONTRIBUTING.md shows how to collect one) - new rules come from real cases.", Danger: model.Safe},
 		},
 		AntiFix: finalizerAntiFix,
 		DocsRef: "docs/failure-modes.md#terminating-no-progress",
+	}
+}
+
+// ---------- 10. phase Failed ----------
+
+type failedPhase struct{}
+
+func (failedPhase) ID() string { return "reclaim-failed" }
+func (failedPhase) Summary() string {
+	return "PV is in phase Failed: Kubernetes could not reclaim it"
+}
+
+func (r failedPhase) Check(pv model.PersistentVolume, st model.State) *model.Diagnosis {
+	if pv.Status.Phase != "Failed" {
+		return nil
+	}
+	// The more specific rules own these cases.
+	if (orphanedCNSSnapshot{}).Check(pv, st) != nil || (csiDeleteVolumeFailing{}).Check(pv, st) != nil {
+		return nil
+	}
+	return &model.Diagnosis{
+		Title:    "Volume reclaim failed",
+		Severity: model.SevCritical,
+		Cause: fmt.Sprintf("The claim is gone and Kubernetes tried to reclaim this volume "+
+			"(reclaimPolicy=%s), but that failed. The status below holds the last error. "+
+			"The backing disk most likely still exists and still uses capacity.",
+			pv.Spec.PersistentVolumeReclaimPolicy),
+		Evidence: append([]string{statusLine(pv)}, evidenceFromEvents(st, pv, "")...),
+		Remediation: []model.Step{
+			step(model.Safe, "Read the status message and any recent events.", "kubectl describe pv %s", pv.Metadata.Name),
+			{Note: "Find out why the storage side refused: credentials, a snapshot or clone that depends on the disk, a disk removed out-of-band, or a provisioner that is not running.", Danger: model.Safe},
+			step(model.Caution, "Do you need the data? Then do this first: it stops further attempts to delete the disk.",
+				`kubectl patch pv %s -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`, pv.Metadata.Name),
+		},
+		AntiFix: finalizerAntiFix,
+		DocsRef: "docs/failure-modes.md#reclaim-failed",
 	}
 }

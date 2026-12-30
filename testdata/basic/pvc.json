@@ -1,9 +1,9 @@
 {"items":[
  {"metadata":{"name":"data-payments-0","namespace":"payments","uid":"aaa-111",
-   "deletionTimestamp":"2026-07-26T17:47:36Z","finalizers":["kubernetes.io/pvc-protection"]},
+   "deletionTimestamp":"2026-12-30T11:40:37Z","finalizers":["kubernetes.io/pvc-protection"]},
   "spec":{"volumeName":"pvc-1a2b3c4d-vsphere"},"status":{"phase":"Bound"}},
  {"metadata":{"name":"data-kafka-0","namespace":"kafka","uid":"ccc-333",
-   "deletionTimestamp":"2026-07-26T20:07:36Z","finalizers":["kubernetes.io/pvc-protection"]},
+   "deletionTimestamp":"2026-12-30T14:00:37Z","finalizers":["kubernetes.io/pvc-protection"]},
   "spec":{"volumeName":"pvc-3c4d5e6f-kasten"},"status":{"phase":"Bound"}},
  {"metadata":{"name":"registry-logs","namespace":"registry","uid":"fff-666"},
   "spec":{"volumeName":"pvc-6f708192-healthy"},"status":{"phase":"Bound"}}

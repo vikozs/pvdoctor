@@ -36,7 +36,7 @@ EVIDENCE
 
 FIX
   1. [safe]      govc volume.snapshot.ls e4f5a6b7-...
-  2. [caution]   govc volume.snapshot.rm e4f5a6b7-... <snapshot-id>
+  2. [ DESTRUCTIVE ] govc volume.snapshot.rm e4f5a6b7-... <snapshot-id>
   3. [safe]      No govc? vCenter > Monitor > Cloud Native Storage > Container Volumes
   4. [safe]      kubectl get pv pvc-1a2b3c4d-vsphere -w
                  The finalizer clears itself. Do nothing else.
@@ -90,11 +90,38 @@ support bundle and you can diagnose it without credentials — useful for vendor
 consultants, and anyone triaging a cluster they can't reach:
 
 ```sh
-mkdir dump && for r in pv pvc pods nodes volumeattachments namespaces events; do
-  kubectl get $r -A -o json > dump/$r.json 2>/dev/null || kubectl get $r -o json > dump/$r.json
-done
+(
+  set -euo pipefail
+  umask 077
+  mkdir dump
+  for r in pv pvc pods nodes volumeattachments events; do
+    kubectl get "$r" -A -o json | jq '{items: [.items[] | {
+      metadata: (.metadata | {name, namespace, uid, finalizers, creationTimestamp, deletionTimestamp}),
+      spec: (.spec // {} | {nodeName, attacher, volumeName, capacity, accessModes, storageClassName,
+        persistentVolumeReclaimPolicy, claimRef,
+        source: {persistentVolumeName: .source.persistentVolumeName?},
+        csi: (.csi | if . then {driver, volumeHandle, fsType} else null end),
+        volumes: [.volumes[]? | select(.persistentVolumeClaim) | {name, persistentVolumeClaim}]}),
+      status: (.status // {} | {phase, reason, message, attached, attachError, detachError}),
+      reason, message, type, count, lastTimestamp, involvedObject}]}' > "dump/$r.json"
+  done
+)
 pvdoctor scan --from dump
 ```
+
+The `jq` filter keeps only the fields `pvdoctor` reads. A plain `kubectl get pods
+-o json` would also write environment variables, arguments and annotations to
+disk, and those often hold passwords. The filtered dump still contains names,
+hosts and event messages, so treat it as internal.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Everything was read, and `--fail-on` was not reached |
+| 1 | A finding at or above the `--fail-on` severity exists |
+| 2 | Bad command line, for example an unknown rule or volume |
+| 3 | The volumes could not be read, or another resource is missing |
 
 ## What it detects
 
@@ -108,6 +135,7 @@ pvdoctor scan --from dump
 | `stale-claimref` | PV reserved for a PVC that was deleted — nothing new can bind |
 | `retain-released-expected` | `Released` + `reclaimPolicy=Retain` is not a bug |
 | `multi-attach-rwo` | RWO volume being pulled to a second node |
+| `reclaim-failed` | Phase `Failed`, even when the events that explain it have expired |
 | `terminating-no-progress` | Stuck > 15 min with no recognised cause |
 
 Full write-ups, including the exact error strings you probably searched for, are
@@ -123,8 +151,12 @@ in [docs/failure-modes.md](docs/failure-modes.md).
   builds offline, and has no supply chain to audit.
 - **Rules are pure functions** over a state snapshot: no I/O, no mutation. Every
   rule is tested against JSON fixtures, so contributing one needs no cluster.
-- **Degrades gracefully.** Can't list pods cluster-wide? You still get PV
-  diagnostics, with a warning about what was missing.
+- **Degrades gracefully, and says so.** Can't list pods cluster-wide? You still get
+  PV diagnostics. Rules that need the missing data stay silent instead of guessing,
+  the output lists what was not checked (`"complete": false` in JSON), and the exit
+  code is 3 unless you pass `--allow-incomplete`.
+- **Commands are safe to paste.** Names and volume handles from the cluster are
+  shell-quoted, and control characters are never printed.
 
 ## Contributing a rule
 

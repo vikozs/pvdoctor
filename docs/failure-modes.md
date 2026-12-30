@@ -64,12 +64,11 @@ clone or snapshot still depends on it, or the backend is read-only or full.
 specific enough to act on:
 
 ```sh
-# OpenShift
-kubectl -n openshift-cluster-csi-drivers logs -l app=<driver> -c csi-provisioner --tail=200
-# upstream
-kubectl -n kube-system logs -l app=<driver> -c csi-provisioner --tail=200
+kubectl get pods -A | grep -i csi     # find the controller pod of your driver
+kubectl -n <namespace> logs <controller-pod> -c csi-provisioner --tail=200
 ```
 
+On OpenShift the namespace is usually `openshift-cluster-csi-drivers`.
 Grep for the volume handle. Fix the underlying condition; the finalizer clears
 itself. If the volume genuinely no longer exists on the array, the right fix is
 still to make the delete path succeed — most drivers treat "not found" as success
@@ -145,15 +144,26 @@ later block CSI `DeleteVolume`. You trade a visible problem for an invisible one
 While it is set, the volume is reserved for a claim that will never return, so no
 new PVC can bind — even one with a matching name, because the UID differs.
 
-**Safe fix.** With `reclaimPolicy=Retain` the data is intact. Clear only the
-claimRef to return the volume to `Available`:
+**Safe fix.** It depends on the reclaim policy.
+
+With `Delete`, Kubernetes is entitled to remove the backing disk and may already
+be doing so. If you need the data, stop that first, then confirm on the storage
+system that the disk still exists:
+
+```sh
+kubectl patch pv <name> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+```
+
+With `Retain`, Kubernetes has not deleted the data. Clear only the claimRef to
+return the volume to `Available`:
 
 ```sh
 kubectl patch pv <name> --type=json -p='[{"op":"remove","path":"/spec/claimRef"}]'
 ```
 
-Reversible, and it does not touch the backing disk. To bind it to a specific new
-PVC instead, set `claimRef.name`/`.namespace` and clear `claimRef.uid`.
+This does not touch the backing disk, but any matching PVC can then bind to the
+volume and write to it. To bind it to a specific new PVC instead, set
+`claimRef.name`/`.namespace` and clear `claimRef.uid`.
 
 ---
 
@@ -187,6 +197,24 @@ StatefulSet. After a genuine node failure, wait for the detach timeout (~6 min)
 or confirm the node is gone before forcing anything — two kernels writing one
 filesystem is worse than downtime. If access really must be shared, move to an
 RWX class (CephFS, NFS) rather than fighting the attachment.
+
+---
+
+## reclaim-failed
+
+**Searched for:** `PV Failed`, `VolumeFailedDelete`, `no deletable volume plugin
+matched`.
+
+**What is happening.** The claim was deleted and Kubernetes tried to reclaim the
+volume, but that failed. Events expire after an hour by default, so often only
+`status.message` still says why.
+
+**Safe fix.** Read the message, then fix the storage side: credentials, a snapshot
+or clone that depends on the disk, or a provisioner that is not running. If you
+need the data, set `persistentVolumeReclaimPolicy` to `Retain` first, so that a
+retry cannot delete the disk.
+
+**Do not** remove the finalizer. The disk most likely still exists.
 
 ---
 
